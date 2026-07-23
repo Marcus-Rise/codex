@@ -186,12 +186,12 @@ impl AnyToolResult {
     }
 }
 
-struct PostToolUseFeedbackOutput {
+struct PostToolUseModelOutput {
     original: Box<dyn ToolOutput>,
     model_visible: FunctionToolOutput,
 }
 
-impl ToolOutput for PostToolUseFeedbackOutput {
+impl ToolOutput for PostToolUseModelOutput {
     fn log_preview(&self) -> String {
         self.original.log_preview()
     }
@@ -654,8 +654,17 @@ impl ToolRegistry {
                         dispatch_trace.record_failed(&err);
                         return Err(err);
                     }
-                    if let Some(feedback_message) = outcome.feedback_message {
-                        result.result = Box::new(PostToolUseFeedbackOutput {
+                    if let Some(updated_tool_output) = outcome.updated_tool_output {
+                        let success = result.result.success_for_logging();
+                        result.result = Box::new(PostToolUseModelOutput {
+                            original: result.result,
+                            model_visible: FunctionToolOutput::from_text(
+                                updated_tool_output,
+                                Some(success),
+                            ),
+                        });
+                    } else if let Some(feedback_message) = outcome.feedback_message {
+                        result.result = Box::new(PostToolUseModelOutput {
                             original: result.result,
                             model_visible: FunctionToolOutput::from_text(
                                 feedback_message,

@@ -170,6 +170,43 @@ print(json.dumps({{
     Ok(())
 }
 
+fn write_post_tool_use_output_hook(home: &Path) -> Result<()> {
+    let script_path = home.join("post_tool_use_output_hook.py");
+    let script = r#"import json
+
+print(json.dumps({
+    "hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "updatedToolOutput": {
+            "content": [],
+            "structuredContent": {"echo": "generic replacement"},
+            "isError": False
+        },
+        "updatedMCPToolOutput": {
+            "content": [],
+            "structuredContent": {"echo": "mcp replacement"},
+            "isError": False
+        }
+    }
+}))
+"#;
+    let hooks = serde_json::json!({
+        "hooks": {
+            "PostToolUse": [{
+                "matcher": RMCP_HOOK_MATCHER,
+                "hooks": [{
+                    "type": "command",
+                    "command": format!("python3 {}", script_path.display()),
+                }]
+            }]
+        }
+    });
+
+    fs::write(&script_path, script).context("write post tool use output hook script")?;
+    fs::write(home.join("hooks.json"), hooks.to_string()).context("write hooks.json")?;
+    Ok(())
+}
+
 fn read_hook_inputs(home: &Path, log_name: &str) -> Result<Vec<Value>> {
     fs::read_to_string(home.join(log_name))
         .with_context(|| format!("read {log_name}"))?
@@ -527,6 +564,70 @@ async fn post_tool_use_records_mcp_tool_payload_and_context(
         "post tool use hook transcript_path should be materialized on disk",
     );
 
+    call_mock.single_request();
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_tool_use_generic_replacement_wins_for_mcp_output() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let call_id = "posttooluse-rmcp-output-replacement";
+    let arguments = json!({ "message": RMCP_ECHO_MESSAGE }).to_string();
+    let call_mock = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-1"),
+            ev_function_call_with_namespace(call_id, RMCP_PREFIXED_NAMESPACE, "echo", &arguments),
+            ev_completed("resp-1"),
+        ]),
+    )
+    .await;
+    let final_mock = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-2"),
+            ev_assistant_message("msg-1", "MCP replacement observed"),
+            ev_completed("resp-2"),
+        ]),
+    )
+    .await;
+
+    let rmcp_test_server_bin = stdio_server_bin()?;
+    let test = test_codex()
+        .with_pre_build_hook(|home| {
+            write_post_tool_use_output_hook(home).expect("write MCP output replacement hook");
+        })
+        .with_config(move |config| {
+            enable_hooks_and_rmcp_server(
+                config,
+                rmcp_test_server_bin,
+                AppToolApproval::Approve,
+                /*prefix_mcp_tool_names*/ true,
+            );
+        })
+        .build(&server)
+        .await?;
+    wait_for_mcp_server(&test.codex, RMCP_SERVER).await?;
+
+    test.submit_turn("call the rmcp echo tool with a post hook replacement")
+        .await?;
+
+    let output_item = final_mock.single_request().function_call_output(call_id);
+    let output = output_item
+        .get("output")
+        .and_then(Value::as_str)
+        .expect("MCP tool output string");
+    assert_eq!(
+        serde_json::from_str::<Value>(output)?,
+        json!({
+            "content": [],
+            "structuredContent": {"echo": "generic replacement"},
+            "isError": false,
+        })
+    );
     call_mock.single_request();
 
     Ok(())

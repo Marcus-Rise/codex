@@ -320,13 +320,13 @@ async fn write_stdin_does_not_expose_default_pre_tool_use_payload() {
 }
 
 #[test]
-fn post_tool_use_feedback_output_keeps_code_mode_result_typed() {
+fn post_tool_use_model_output_keeps_code_mode_result_typed() {
     let result = AnyToolResult {
         call_id: "call-1".to_string(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
         },
-        result: Box::new(PostToolUseFeedbackOutput {
+        result: Box::new(PostToolUseModelOutput {
             original: Box::new(codex_tools::JsonToolOutput::new(
                 serde_json::json!({ "typed": true }),
             )),
@@ -353,7 +353,7 @@ fn post_tool_use_feedback_output_keeps_code_mode_result_typed() {
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
         },
-        result: Box::new(PostToolUseFeedbackOutput {
+        result: Box::new(PostToolUseModelOutput {
             original: Box::new(codex_tools::JsonToolOutput::new(
                 serde_json::json!({ "typed": true }),
             )),
@@ -368,6 +368,40 @@ fn post_tool_use_feedback_output_keeps_code_mode_result_typed() {
     assert_eq!(
         result.code_mode_result(),
         serde_json::json!({ "typed": true })
+    );
+}
+
+#[test]
+fn post_tool_use_model_output_preserves_failure_semantics() {
+    let result = AnyToolResult {
+        call_id: "call-1".to_string(),
+        payload: ToolPayload::Function {
+            arguments: "{}".to_string(),
+        },
+        result: Box::new(PostToolUseModelOutput {
+            original: Box::new(crate::tools::context::FunctionToolOutput::from_text(
+                "original".to_string(),
+                Some(false),
+            )),
+            model_visible: crate::tools::context::FunctionToolOutput::from_text(
+                "replacement".to_string(),
+                Some(false),
+            ),
+        }),
+        post_tool_use_payload: None,
+    };
+
+    assert_eq!(
+        result.into_response(),
+        ResponseInputItem::FunctionCallOutput {
+            call_id: "call-1".to_string(),
+            output: codex_protocol::models::FunctionCallOutputPayload {
+                body: codex_protocol::models::FunctionCallOutputBody::Text(
+                    "replacement".to_string()
+                ),
+                success: Some(false),
+            },
+        }
     );
 }
 

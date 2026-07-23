@@ -43,6 +43,7 @@ pub struct PostToolUseOutcome {
     pub should_block: bool,
     pub additional_contexts: Vec<String>,
     pub feedback_message: Option<String>,
+    pub updated_tool_output: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -50,7 +51,11 @@ struct PostToolUseHandlerData {
     should_block: bool,
     additional_contexts_for_model: Vec<AdditionalContext>,
     feedback_messages_for_model: Vec<String>,
+    updated_tool_output: Option<Value>,
+    updated_mcp_tool_output: Option<Value>,
 }
+
+const MAX_UPDATED_TOOL_OUTPUT_BYTES: usize = 32 * 1024;
 
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
@@ -88,6 +93,7 @@ pub(crate) async fn run(
             should_block: false,
             additional_contexts: Vec::new(),
             feedback_message: None,
+            updated_tool_output: None,
         };
     }
 
@@ -104,7 +110,7 @@ pub(crate) async fn run(
         }
     };
 
-    let results = dispatcher::execute_handlers(
+    let mut results = dispatcher::execute_handlers(
         shell,
         matched,
         input_json,
@@ -113,6 +119,9 @@ pub(crate) async fn run(
         parse_completed,
     )
     .await;
+
+    let updated_tool_output =
+        select_updated_tool_output(&mut results, &request.tool_name, &request.tool_response);
 
     let additional_contexts = common::flatten_additional_contexts(
         results
@@ -140,6 +149,7 @@ pub(crate) async fn run(
         should_block,
         additional_contexts,
         feedback_message,
+        updated_tool_output,
     }
 }
 
@@ -178,6 +188,8 @@ fn parse_completed(
     let mut should_block = false;
     let mut additional_contexts_for_model = Vec::new();
     let mut feedback_messages_for_model = Vec::new();
+    let mut updated_tool_output = None;
+    let mut updated_mcp_tool_output = None;
 
     match run_result.error.as_deref() {
         Some(error) => {
@@ -226,17 +238,17 @@ fn parse_completed(
                             .and_then(common::trimmed_non_empty)
                             .unwrap_or(stop_text);
                         feedback_messages_for_model.push(model_feedback);
-                    } else if let Some(invalid_reason) = parsed.invalid_reason {
+                    } else if let Some(invalid_reason) = &parsed.invalid_reason {
                         status = HookRunStatus::Failed;
                         entries.push(HookOutputEntry {
                             kind: HookOutputEntryKind::Error,
-                            text: invalid_reason,
+                            text: invalid_reason.clone(),
                         });
-                    } else if let Some(invalid_block_reason) = parsed.invalid_block_reason {
+                    } else if let Some(invalid_block_reason) = &parsed.invalid_block_reason {
                         status = HookRunStatus::Failed;
                         entries.push(HookOutputEntry {
                             kind: HookOutputEntryKind::Error,
-                            text: invalid_block_reason,
+                            text: invalid_block_reason.clone(),
                         });
                     } else if parsed.should_block {
                         status = HookRunStatus::Blocked;
@@ -248,6 +260,14 @@ fn parse_completed(
                             });
                             feedback_messages_for_model.push(reason);
                         }
+                    }
+                    let can_replace_output = parsed.universal.continue_processing
+                        && !parsed.should_block
+                        && parsed.invalid_reason.is_none()
+                        && parsed.invalid_block_reason.is_none();
+                    if can_replace_output {
+                        updated_tool_output = parsed.updated_tool_output;
+                        updated_mcp_tool_output = parsed.updated_mcp_tool_output;
                     }
                 } else if output_parser::looks_like_json(&run_result.stdout) {
                     status = HookRunStatus::Failed;
@@ -302,6 +322,8 @@ fn parse_completed(
             should_block,
             additional_contexts_for_model,
             feedback_messages_for_model,
+            updated_tool_output,
+            updated_mcp_tool_output,
         },
         completion_order: 0,
     }
@@ -313,6 +335,83 @@ fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> PostTo
         should_block: false,
         additional_contexts: Vec::new(),
         feedback_message: None,
+        updated_tool_output: None,
+    }
+}
+
+/// Selects the last valid replacement in configured hook order.
+///
+/// Within one hook response the generic field takes precedence over the
+/// MCP-specific compatibility field. Replacements must preserve the JSON kind
+/// exposed at `tool_response` and remain bounded before entering model context.
+fn select_updated_tool_output(
+    results: &mut [dispatcher::ParsedHandler<PostToolUseHandlerData>],
+    tool_name: &str,
+    original_tool_response: &Value,
+) -> Option<String> {
+    let is_mcp_tool = tool_name.starts_with("mcp__");
+    let expected_kind = json_kind_name(original_tool_response);
+    let mut selected = None;
+
+    for result in results {
+        let candidate = if let Some(updated_tool_output) = result.data.updated_tool_output.as_ref()
+        {
+            Some(updated_tool_output)
+        } else if is_mcp_tool {
+            result.data.updated_mcp_tool_output.as_ref()
+        } else if result.data.updated_mcp_tool_output.is_some() {
+            result.completed.run.entries.push(HookOutputEntry {
+                kind: HookOutputEntryKind::Warning,
+                text: "ignored updatedMCPToolOutput for non-MCP tool".to_string(),
+            });
+            None
+        } else {
+            None
+        };
+
+        let Some(candidate) = candidate else {
+            continue;
+        };
+
+        let candidate_kind = json_kind_name(candidate);
+        if candidate_kind != expected_kind {
+            result.completed.run.entries.push(HookOutputEntry {
+                kind: HookOutputEntryKind::Warning,
+                text: format!(
+                    "ignored updated tool output: expected {expected_kind}, got {candidate_kind}"
+                ),
+            });
+            continue;
+        }
+
+        let replacement = match candidate {
+            Value::String(text) => text.clone(),
+            _ => candidate.to_string(),
+        };
+        if replacement.len() > MAX_UPDATED_TOOL_OUTPUT_BYTES {
+            result.completed.run.entries.push(HookOutputEntry {
+                kind: HookOutputEntryKind::Warning,
+                text: format!(
+                    "ignored updated tool output larger than {MAX_UPDATED_TOOL_OUTPUT_BYTES} bytes"
+                ),
+            });
+            continue;
+        }
+
+        selected = Some(replacement);
+    }
+
+    selected
+}
+
+fn json_kind_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
@@ -368,6 +467,8 @@ mod tests {
                 should_block: true,
                 additional_contexts_for_model: Vec::new(),
                 feedback_messages_for_model: vec!["bash output looked sketchy".to_string()],
+                updated_tool_output: None,
+                updated_mcp_tool_output: None,
             }
         );
         assert_eq!(parsed.completed.run.status, HookRunStatus::Blocked);
@@ -396,6 +497,8 @@ mod tests {
                     limit: AdditionalContextLimit::from_config(Some(17)),
                 }],
                 feedback_messages_for_model: Vec::new(),
+                updated_tool_output: None,
+                updated_mcp_tool_output: None,
             }
         );
         assert_eq!(
@@ -408,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_updated_mcp_tool_output_fails_open() {
+    fn updated_mcp_tool_output_is_recorded() {
         let parsed = parse_completed(
             &handler(),
             run_result(
@@ -425,16 +528,12 @@ mod tests {
                 should_block: false,
                 additional_contexts_for_model: Vec::new(),
                 feedback_messages_for_model: Vec::new(),
+                updated_tool_output: None,
+                updated_mcp_tool_output: Some(json!({"ok": true})),
             }
         );
-        assert_eq!(parsed.completed.run.status, HookRunStatus::Failed);
-        assert_eq!(
-            parsed.completed.run.entries,
-            vec![HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: "PostToolUse hook returned unsupported updatedMCPToolOutput".to_string(),
-            }]
-        );
+        assert_eq!(parsed.completed.run.status, HookRunStatus::Completed);
+        assert_eq!(parsed.completed.run.entries, Vec::<HookOutputEntry>::new());
     }
 
     #[test]
@@ -451,6 +550,8 @@ mod tests {
                 should_block: true,
                 additional_contexts_for_model: Vec::new(),
                 feedback_messages_for_model: vec!["post hook says pause".to_string()],
+                updated_tool_output: None,
+                updated_mcp_tool_output: None,
             }
         );
         assert_eq!(parsed.completed.run.status, HookRunStatus::Blocked);
@@ -474,6 +575,8 @@ mod tests {
                 should_block: false,
                 additional_contexts_for_model: Vec::new(),
                 feedback_messages_for_model: vec!["post-tool hook says stop".to_string()],
+                updated_tool_output: None,
+                updated_mcp_tool_output: None,
             }
         );
         assert_eq!(parsed.completed.run.status, HookRunStatus::Stopped);
@@ -500,6 +603,8 @@ mod tests {
                 should_block: false,
                 additional_contexts_for_model: Vec::new(),
                 feedback_messages_for_model: vec!["PostToolUse hook stopped execution".to_string()],
+                updated_tool_output: None,
+                updated_mcp_tool_output: None,
             }
         );
         assert_eq!(parsed.completed.run.status, HookRunStatus::Stopped);
@@ -526,10 +631,104 @@ mod tests {
                 should_block: false,
                 additional_contexts_for_model: Vec::new(),
                 feedback_messages_for_model: Vec::new(),
+                updated_tool_output: None,
+                updated_mcp_tool_output: None,
             }
         );
         assert_eq!(parsed.completed.run.status, HookRunStatus::Completed);
         assert_eq!(parsed.completed.run.entries, Vec::<HookOutputEntry>::new());
+    }
+
+    #[test]
+    fn last_valid_updated_tool_output_wins() {
+        let mut results = vec![
+            parse_completed(
+                &handler(),
+                run_result(
+                    Some(0),
+                    r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":"first"}}"#,
+                    "",
+                ),
+                Some("turn-1".to_string()),
+            ),
+            parse_completed(
+                &handler(),
+                run_result(
+                    Some(0),
+                    r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":"second"}}"#,
+                    "",
+                ),
+                Some("turn-1".to_string()),
+            ),
+        ];
+
+        assert_eq!(
+            super::select_updated_tool_output(&mut results, "Bash", &json!("original")),
+            Some("second".to_string())
+        );
+    }
+
+    #[test]
+    fn generic_replacement_precedes_mcp_specific_replacement() {
+        let mut results = vec![parse_completed(
+            &handler(),
+            run_result(
+                Some(0),
+                r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":{"source":"generic"},"updatedMCPToolOutput":{"source":"mcp"}}}"#,
+                "",
+            ),
+            Some("turn-1".to_string()),
+        )];
+
+        assert_eq!(
+            super::select_updated_tool_output(
+                &mut results,
+                "mcp__memory__lookup",
+                &json!({"source": "original"}),
+            ),
+            Some(r#"{"source":"generic"}"#.to_string())
+        );
+    }
+
+    #[test]
+    fn invalid_json_kind_is_ignored() {
+        let mut results = vec![parse_completed(
+            &handler(),
+            run_result(
+                Some(0),
+                r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":{"redacted":true}}}"#,
+                "",
+            ),
+            Some("turn-1".to_string()),
+        )];
+
+        assert_eq!(
+            super::select_updated_tool_output(&mut results, "Bash", &json!("original")),
+            None
+        );
+        assert_eq!(
+            results[0].completed.run.entries,
+            vec![HookOutputEntry {
+                kind: HookOutputEntryKind::Warning,
+                text: "ignored updated tool output: expected string, got object".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn block_decision_discards_replacement() {
+        let parsed = parse_completed(
+            &handler(),
+            run_result(
+                Some(0),
+                r#"{"decision":"block","reason":"blocked","hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":"replacement"}}"#,
+                "",
+            ),
+            Some("turn-1".to_string()),
+        );
+
+        assert_eq!(parsed.data.updated_tool_output, None);
+        assert_eq!(parsed.completed.run.status, HookRunStatus::Blocked);
     }
 
     #[test]
